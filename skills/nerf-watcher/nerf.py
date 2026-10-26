@@ -19,14 +19,13 @@ plan is buying less work: a possible nerf.
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
 HOME = os.path.expanduser(os.environ.get("NERF_HOME", "~/.nerf-watcher"))
 PROJECTS = os.path.join(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")), "projects")
-USAGE_CMD = os.environ.get("NERF_USAGE_CMD", "python3 ~/.claude/skills/usage-pacer/usage.py --json")
+USAGE_CMD = [sys.executable, os.path.expanduser("~/.claude/skills/usage-pacer/usage.py"), "--json"]
 THRESHOLD = float(os.environ.get("NERF_THRESHOLD", 1.5))  # flag when $/1% is below baseline / this
 STREAK = int(os.environ.get("NERF_STREAK", 2))  # consecutive low windows needed to flag
 MIN_UTIL = float(os.environ.get("NERF_MIN_UTIL", 10))  # windows below this % are too coarse to score
@@ -331,8 +330,7 @@ def fetch_usage(argv):
         with open(argv[argv.index("--input") + 1]) as f:
             return json.load(f)
     try:
-        out = subprocess.run([os.path.expanduser(p) for p in shlex.split(USAGE_CMD)],
-                             capture_output=True, text=True, timeout=30)
+        out = subprocess.run(USAGE_CMD, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
         die("usage command failed: %s" % e)
     if out.returncode:
@@ -340,7 +338,7 @@ def fetch_usage(argv):
     try:
         return json.loads(out.stdout)
     except ValueError:
-        die("usage command did not return JSON. Set NERF_USAGE_CMD to a command that does.")
+        die("usage-pacer did not return JSON. Is it installed at ~/.claude/skills/usage-pacer?")
 
 
 def pacer_lines(data):

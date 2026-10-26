@@ -86,7 +86,6 @@ Needs matplotlib (`python3 -m pip install --user matplotlib`); everything else i
 | `NERF_STREAK` | 2 | Consecutive low windows needed to flag |
 | `NERF_MIN_UTIL` | 10 | Skip windows under this % (too coarse) |
 | `NERF_HOME` | `~/.nerf-watcher` | Log and state directory |
-| `NERF_USAGE_CMD` | usage-pacer `--json` | Any command printing usage JSON |
 | `NERF_TTL_PRICING` | off | `1` prices 1h cache writes at the API's higher rate |
 | `NERF_PRICES` | built-in | JSON of per-family `[in, out, cache read, write 5m, write 1h]` $/MTok |
 
