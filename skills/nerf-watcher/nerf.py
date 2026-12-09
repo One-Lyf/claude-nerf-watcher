@@ -49,6 +49,7 @@ KINDS = ["input", "output", "cache_read", "cache_write"]
 READINGS = os.path.join(HOME, "readings.jsonl")
 INDEX = os.path.join(HOME, "token-index.json")
 STATE = os.path.join(HOME, "state.json")
+WEEKLY = os.path.join(HOME, "weekly.jsonl")  # 7d readings (Jeff 12-09: track the weekly limit too)
 
 
 def die(msg):
@@ -231,6 +232,67 @@ def score_windows(readings, msgs, now):
     return out
 
 
+# ---------- weekly (7d) ----------
+
+def extract_weekly(data):
+    w = (data.get("windows") or {}).get("7d") or {}
+    used, reset = w.get("used"), w.get("resets_at")
+    if used is None or not reset:
+        return None
+    return float(used), hour_round(parse_time(reset))
+
+
+def hour_round(t):
+    """1:59 PM and 2:00 PM are the same reset."""
+    return (t + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+
+
+def read_weekly():
+    out = []
+    try:
+        with open(WEEKLY) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    out.append((parse_time(r["ts"]), float(r["used"]), hour_round(parse_time(r["resets_at"]))))
+                except (ValueError, KeyError):
+                    continue
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def score_weeks(readings, msgs, now):
+    """One score per 7d window: work (API-rate $) from window start to its highest reading, over that %."""
+    best = {}
+    for ts, used, reset in readings:
+        if reset - timedelta(days=7) <= ts <= reset and (reset not in best or used >= best[reset][1]):
+            best[reset] = (ts, used)
+    out = []
+    for reset in sorted(best):
+        ts, used = best[reset]
+        if used < MIN_UTIL:
+            continue
+        total, _, tokens, _ = tally(msgs, reset - timedelta(days=7), ts)
+        if total > 0:
+            out.append({"reset": reset, "closed": reset <= now, "used": used,
+                        "per_pct": total / used, "tok_pct": sum(tokens.values()) / used})
+    return out
+
+
+def weekly_lines(weeks):
+    lines = ["week resets       used  work$/1%  Mtok/1%   (API-rate value of work bought per 1%; higher = more generous)"]
+    for w in weeks:
+        lines.append("%-17s %3d%%   %6.2f   %6.2f%s" % (local(w["reset"]), w["used"], w["per_pct"],
+                                                   w["tok_pct"] / 1e6, "" if w["closed"] else "  (open)"))
+    return lines
+
+
+def cmd_weekly(argv):
+    for line in weekly_lines(score_weeks(read_weekly(), update_index(), datetime.now(timezone.utc))):
+        print(line)
+
+
 PLAN_MULT = {"pro": 1, "max5": 5, "max20": 20}  # 5h limit relative to Pro
 
 
@@ -276,7 +338,7 @@ def mix_line(mix_dollars):
 
 
 def chart(windows, base, n=12):
-    lines = ["window ends      used   $/1%  Ktok/1%  vs base"]
+    lines = ["window ends      used  work$/1% Ktok/1%  vs base   (API-rate value of work per 1%; higher = more generous)"]
     prev = None
     for w in windows[-n:]:
         if w.get("plan") and w["plan"] != prev:
@@ -345,15 +407,53 @@ def pacer_lines(data):
     if "windows" not in data:
         return []
     lines = []
-    for label in ("5h", "7d"):
+    for label in ("5h", "7d", "7d Fable"):
         w = data["windows"].get(label) or {}
         if "used" in w:
-            lines.append("%s  used %3d%%  target %3d%%  %-8s resets %s" % (
+            lines.append("%-8s used %3d%%  target %3d%%  %-8s resets %s" % (
                 label, w["used"], w.get("target", 0), w.get("status", ""),
                 local(parse_time(w["resets_at"])) if w.get("resets_at") else "-"))
-    if data.get("advice"):
-        lines.append("advice: " + data["advice"])
+    advice = data.get("advice")
+    bank = reset_bank()
+    # Only weekly-pace advice is overridden; EASE OFF (5h) and STOP (cap hit) still stand.
+    # Jeff 2026-11-18: pace the 5h window along its straight line so it lands ~95% just before
+    # reset, every window, round the clock. Never hit 100%, never idle. The reset bank only
+    # relaxes the 7d watch; the 5h pacing rules never change.
+    w = data["windows"].get("5h") or {}
+    w5, t5 = w.get("used", 0), w.get("target", 0)
+    if bank and w and advice and not advice.startswith("STOP"):
+        if w5 > t5 + 5:
+            advice = ("5h AHEAD (used %d%% vs pace %d%%): launch nothing new until the line catches up; "
+                      "keep running agents going. Reset bank live (%s), so ignore 7d." % (w5, t5, bank))
+        elif w5 < t5 - 5:
+            advice = ("5h BEHIND (used %d%% vs pace %d%%): launch more parallel work now from the graph "
+                      "frontier; never idle on one question. Reset bank live (%s), so ignore 7d." % (w5, t5, bank))
+        else:
+            advice = ("5h ON PACE (%d%% vs %d%%): keep the lanes full at this rate. Reset bank live (%s), "
+                      "so ignore 7d." % (w5, t5, bank))
+    if advice:
+        lines.append("advice: " + advice)
     return lines
+
+
+def reset_bank():
+    """Banked free limit resets Jeff holds (Jeff 11-11 / 11-18: full steam while any remain)."""
+    try:
+        with open(os.path.expanduser("~/.local/state/hand/reset-bank.json")) as f:
+            b = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    # Jeff 11-21: "too late in the week to make using the weekly reset worth it". While
+    # hold_until is in the future the bank is held, so the 7d watch applies normally.
+    hold = b.get("hold_until")
+    if hold:
+        try:
+            if datetime.now() < datetime.fromisoformat(hold):
+                return ""
+        except ValueError:
+            pass
+    parts =["%d %s" % (b[k], k.capitalize()) for k in ("full", "fable") if int(b.get(k) or 0) > 0]
+    return " + ".join(parts)
 
 
 def print_verdict(windows, base):
@@ -372,6 +472,10 @@ def cmd_tick(argv):
     r = extract_reading(data)
     if r:
         append_readings([(now, r[0], r[1], "live")])
+    wk = extract_weekly(data)
+    if wk:
+        with open(WEEKLY, "a") as f:
+            f.write(json.dumps({"ts": now.isoformat(), "used": wk[0], "resets_at": wk[1].isoformat()}) + "\n")
     state = load_json(STATE, {})
     reported = set(state.get("reported", []))
     windows = score_windows(read_readings(), update_index(), now)
@@ -386,6 +490,11 @@ def cmd_tick(argv):
         save_json(STATE, state)
     for line in pacer_lines(data):
         print(line)
+    weeks = score_weeks(read_weekly(), update_index(), now)
+    if weeks:
+        cur, past = weeks[-1], [w for w in weeks if w["closed"]]
+        print("7d work so far: $%.2f per 1%% of weekly (%d%% used)%s" % (cur["per_pct"], cur["used"],
+              "; past weeks median $%.2f" % sorted(w["per_pct"] for w in past)[len(past) // 2] if past else "; first tracked week"))
 
 
 PACER_5H = re.compile(r"^5h\s+used\s+(\d+(?:\.\d+)?)%.*?resets in (\d+)h(\d+)m", re.M)
@@ -563,9 +672,9 @@ def cmd_graph(argv):
 def main(argv):
     os.makedirs(HOME, exist_ok=True)
     cmds = {"tick": cmd_tick, "backfill": cmd_backfill, "report": cmd_report, "baseline": cmd_baseline,
-            "plan": cmd_plan, "graph": cmd_graph}
+            "plan": cmd_plan, "graph": cmd_graph, "weekly": cmd_weekly}
     if not argv or argv[0] not in cmds:
-        die("usage: nerf.py tick|backfill|report|baseline FROM TO|plan DATE NAME [MULT]|graph [OUT.png]")
+        die("usage: nerf.py tick|weekly|backfill|report|baseline FROM TO|plan DATE NAME [MULT]|graph [OUT.png]")
     cmds[argv[0]](argv[1:])
 
 
